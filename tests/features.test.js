@@ -9,9 +9,9 @@ test('profile, people, cards and splits persist in SQLite and pending splits are
   const directory = mkdtempSync(join(tmpdir(), 'expense-feature-test-'));
   const script = `
     import assert from 'node:assert/strict';
-    import { featureRequest, listTransactions } from ${JSON.stringify(new URL('../src/features.js', import.meta.url).href)};
-    import { balances } from ${JSON.stringify(new URL('../public/splits.js', import.meta.url).href)};
-    import { db, userId } from ${JSON.stringify(new URL('../src/store.js', import.meta.url).href)};
+    import { deleteTransaction, featureRequest, listTransactions } from ${JSON.stringify(new URL('../src/features.js', import.meta.url).href)};
+    import { balances, outstanding } from ${JSON.stringify(new URL('../public/splits.js', import.meta.url).href)};
+    import { db, findOrCreateUser, set, userId, withUser } from ${JSON.stringify(new URL('../src/store.js', import.meta.url).href)};
     import { addManualTransaction } from ${JSON.stringify(new URL('../src/manual.js', import.meta.url).href)};
     const manualInput = { date: '2020-01-01', time: '12:30', merchant: 'Lunch', amount: 12550, type: 'expense', category: 'Food & dining', bank: 'Cash' };
     const manual = addManualTransaction(manualInput);
@@ -41,8 +41,52 @@ test('profile, people, cards and splits persist in SQLite and pending splits are
     assert.equal(listTransactions()[0].split.shares[0].amount, 51);
     assert.equal(listTransactions()[0].time, '16:52:46');
     assert.throws(() => featureRequest('/api/splits/test', 'POST', { ...input, paidBy: 'unknown' }));
-    const settled = featureRequest('/api/people/' + person.id + '/settle', 'POST', {});
-    assert.equal(settled.settledBalance, 50);
+    const batch = n => '00000000-0000-4000-8000-00000000000' + n;
+    const settle = (n, ...settlements) => featureRequest('/api/settlements', 'POST', { batchId: batch(n), settlements });
+    const open = () => { const people = featureRequest('/api/people', 'GET'); return Object.fromEntries([...outstanding(listTransactions(), people)].map(([id, value]) => [people.find(p => p.id === id).name, value])); };
+    // A total settled before history existed still counts.
+    set('peopleSettlements', JSON.stringify({ [person.id]: 10 }));
+    assert.equal(open().Friend, 40);
+    for (const amount of [0, 1.5, 41, -40, '40']) await assert.rejects(settle(1, { personId: person.id, amount }));
+    await assert.rejects(settle(1, { personId: 'unknown', amount: 5 }), /not found/);
+    await assert.rejects(settle(1, { personId: person.id, amount: 5 }, { personId: person.id, amount: 5 }));
+    await assert.rejects(settle(1));
+    assert.equal(open().Friend, 40, 'rejected settlements change nothing');
+    // Partial, then a retry of the same request, then the rest.
+    await settle(1, { personId: person.id, amount: 15 });
+    await settle(1, { personId: person.id, amount: 15 });
+    assert.equal(open().Friend, 25);
+    await settle(2, { personId: person.id, amount: 25 });
+    assert.equal(open().Friend, 0);
+    await assert.rejects(settle(3, { personId: person.id, amount: 25 }), /current balance/);
+    // Several people in both directions at once; one invalid amount rejects the whole request.
+    const other = featureRequest('/api/people', 'POST', { name: 'Other' });
+    for (const id of ['both-a', 'both-b']) db.prepare("INSERT INTO transactions (user_id,id,date,merchant,amount,type,account,category,review,note,time) VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(userId(), id, '2026-09-09', 'Taxi', 600, 'expense', '1234', 'Transport', 0, '', '');
+    featureRequest('/api/splits/both-a', 'POST', input);
+    featureRequest('/api/splits/both-b', 'POST', { ...input, paidBy: other.id, participants: [{ id: 'me' }, { id: other.id }] });
+    assert.deepEqual(open(), { Friend: 300, Other: -300 });
+    await assert.rejects(settle(4, { personId: person.id, amount: 300 }, { personId: other.id, amount: 300 }));
+    assert.deepEqual(open(), { Friend: 300, Other: -300 });
+    const count = listTransactions().length;
+    await settle(4, { personId: person.id, amount: 300 }, { personId: other.id, amount: -300 });
+    assert.deepEqual(open(), { Friend: 0, Other: 0 });
+    assert.equal(listTransactions().length, count, 'settling never adds a transaction');
+    // Settlements are private to each user.
+    await withUser(findOrCreateUser('second@example.com'), async () => {
+      assert.deepEqual(featureRequest('/api/people', 'GET'), []);
+      await assert.rejects(featureRequest('/api/settlements/' + batch(4), 'DELETE', {}), /already undone/);
+    });
+    // Undo a whole batch, then a single entry.
+    await featureRequest('/api/settlements/' + batch(4), 'DELETE', {});
+    assert.deepEqual(open(), { Friend: 300, Other: -300 });
+    const partial = featureRequest('/api/people', 'GET')[0].settlements[0];
+    assert.equal(partial.amount, 15);
+    await featureRequest('/api/settlements/' + partial.id, 'DELETE', {});
+    assert.equal(open().Friend, 315);
+    await assert.rejects(featureRequest('/api/settlements/' + partial.id, 'DELETE', {}), /already undone/);
+    await settle(5, { personId: person.id, amount: 15 });
+    for (const id of ['both-a', 'both-b']) deleteTransaction(id);
+    assert.deepEqual(open(), { Friend: 0, Other: 0 });
     assert.equal(featureRequest('/api/people', 'GET')[0].settledBalance, 50);
     db.prepare("INSERT INTO transactions (user_id,id,date,merchant,amount,type,account,category,review,note,time) VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(userId(), 'test-new', '2026-09-10', 'Dinner', 200, 'expense', '1234', 'Food & dining', 0, '', '');
     featureRequest('/api/splits/test-new', 'POST', input);

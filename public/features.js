@@ -1,4 +1,5 @@
-import { allocate, balances, myExpense } from './splits.js';
+import { allocate, myExpense } from './splits.js';
+import { setupSettlements } from './settlements.js';
 import { setupSneezy } from './sneezy.js';
 import { renderAnalytics } from './analytics.js';
 const $ = selector => document.querySelector(selector);
@@ -30,6 +31,7 @@ export function setupFeatures(api, reload, statementImporter) {
     $('#search').dispatchEvent(new Event('input')); $('#ledger-tab').click();
     $('#search').scrollIntoView({ block: 'center' });
   });
+  const settlements = setupSettlements(api, () => people, () => transactions, updated => { people = updated; settlements.render(); });
   $('#export-people-pdf').onclick = async () => {
     const button = $('#export-people-pdf'), status = $('#export-people-status');
     button.disabled = true; status.textContent = 'Preparing PDF...';
@@ -45,22 +47,6 @@ export function setupFeatures(api, reload, statementImporter) {
     finally { button.disabled = false; }
   };
   function personName(id) { return id === 'me' ? 'You' : people.find(p => p.id === id)?.name || 'Unknown person'; }
-  function personBalance(person) {
-    return (balances(transactions, people).get(person.id) || 0) - (person.settledBalance || 0);
-  }
-  function renderPeopleCards() {
-    const container = $('#people-cards');
-    $('#people-empty').hidden = people.length > 0;
-    container.replaceChildren(...people.map((person, index) => {
-      const value = personBalance(person), card = node('article', '', 'balance-card');
-      const avatar = node('div', person.name.trim().slice(0, 1).toUpperCase(), `balance-card-avatar avatar-tone-${index % 4}`); avatar.setAttribute('aria-hidden', 'true');
-      const name = node('h3', person.name, 'balance-card-name');
-      const label = node('p', value > 0 ? 'Owes you' : value < 0 ? 'You owe' : 'Settled', 'balance-card-label');
-      const amount = node('strong', `${value > 0 ? '+' : value < 0 ? '-' : ''}${money(Math.abs(value))}`, `balance-card-amount ${value > 0 ? 'receivable' : value < 0 ? 'owed' : 'settled'}`);
-      const detail = node('small', value ? 'Since the last settlement' : 'No outstanding balance', 'balance-card-detail');
-      card.append(avatar, name, label, amount, detail); return card;
-    }));
-  }
   function renderAlertSenders() {
     $('#alert-senders-list').replaceChildren(...alertSenders.map(sender => {
       const item = node('div', '', 'alert-sender-item');
@@ -74,30 +60,6 @@ export function setupFeatures(api, reload, statementImporter) {
       item.append(email, remove); return item;
     }));
     if (!alertSenders.length) $('#alert-senders-list').append(node('p', 'No alert senders saved yet.', 'muted'));
-  }
-  function renderPeople() {
-    const net = balances(transactions, people);
-    people.forEach(person => {
-      const item = node('div', '', 'person-balance');
-      const value = (net.get(person.id) || 0) - (person.settledBalance || 0);
-      const heading = node('div', '', 'person-balance-heading'), settle = node('button', value ? 'Settle up' : 'Settled', 'secondary');
-      settle.type = 'button'; settle.disabled = !value;
-      settle.onclick = async () => {
-        const message = value > 0 ? `Mark ${person.name}'s ${money(value)} payment as settled?` : `Mark your ${money(-value)} payment to ${person.name} as settled?`;
-        if (!confirm(message)) return;
-        const previous = person.settledBalance || 0;
-        person.settledBalance = net.get(person.id) || 0; renderPeople();
-        try {
-          const result = await api(`/api/people/${person.id}/settle`, 'POST', {});
-          person.settledBalance = result.settledBalance; $('#people-tab-status').textContent = `${person.name} is settled up. New splits will start from ₹0.`; renderPeople();
-        } catch (error) {
-          person.settledBalance = previous; $('#people-tab-status').textContent = error.message; renderPeople();
-        }
-      };
-      heading.append(node('strong', person.name), settle);
-      item.append(heading, node('span', value > 0 ? `Owes you ${money(value)}` : value < 0 ? `You owe ${money(-value)}` : 'Settled / no balance', value < 0 ? 'owed' : 'receivable'));
-    });
-    renderPeopleCards();
   }
   function renderCards() {
     const year = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric' }).format(new Date());
@@ -175,7 +137,7 @@ export function setupFeatures(api, reload, statementImporter) {
     renderAlertSenders();
     const settingsPanel = $('#settings-panel');
     if (settingsPanel && !settingsPanel.querySelector('.alert-senders-card')) { const alertCard = $('.alert-senders-card'); alertCard.classList.add('settings-card'); settingsPanel.append(alertCard); }
-    renderPeople();
+    settlements.render();
     renderCards();
     renderInsights();
     sneezy.render();
@@ -185,7 +147,7 @@ export function setupFeatures(api, reload, statementImporter) {
     profile = {}; people = []; cards = []; alertSenders = []; transactions = [];
     $('#profile-name').textContent = 'Your profile'; $('#profile-email').textContent = 'Connect Gmail';
     $('#profile-photo').hidden = true; $('#profile-photo').removeAttribute('src'); $('#profile-initial').hidden = false; $('#profile-initial').textContent = 'Y';
-    $('#people-cards').replaceChildren(); $('#people-empty').hidden = false; $('#people-tab-status').textContent = ''; $('#export-people-status').textContent = ''; $('#insight-cards').replaceChildren(); $('#trend-chart').replaceChildren(); $('#trend-table').replaceChildren(); $('#category-breakdown').replaceChildren();
+    settlements.render(); $('#people-tab-status').textContent = ''; $('#export-people-status').textContent = ''; $('#insight-cards').replaceChildren(); $('#trend-chart').replaceChildren(); $('#trend-table').replaceChildren(); $('#category-breakdown').replaceChildren();
     $('#alert-senders-list').replaceChildren(); $('#alert-senders-status').textContent = '';
     $('#sneezy-summary').textContent = ''; $('#sneezy-saving').textContent = ''; $('#sneezy-actions').replaceChildren(); $('#sneezy-flags').replaceChildren();
     $('#credit-card-list').replaceChildren(); $('#card-recommendation').hidden = true; $('#cards-empty').hidden = false;
@@ -193,7 +155,7 @@ export function setupFeatures(api, reload, statementImporter) {
   }
   function setTransactions(rows) {
     transactions = rows;
-    renderPeople();
+    settlements.render();
     renderCards();
     renderInsights();
     sneezy.render();
@@ -203,7 +165,7 @@ export function setupFeatures(api, reload, statementImporter) {
   $('#people-tab-form').onsubmit = async event => {
     event.preventDefault();
     const form = event.currentTarget, submit = form.querySelector('button[type="submit"]'); submit.disabled = true;
-    try { const person = await api('/api/people', 'POST', { name: $('#people-tab-person-name').value }); people = [...people, person]; form.reset(); $('#people-tab-error').textContent = ''; $('#people-tab-form').hidden = true; renderPeople(); renderInsights(); sneezy.render(); }
+    try { const person = await api('/api/people', 'POST', { name: $('#people-tab-person-name').value }); people = [...people, person]; form.reset(); $('#people-tab-error').textContent = ''; $('#people-tab-form').hidden = true; settlements.render(); renderInsights(); sneezy.render(); }
     catch (error) { $('#people-tab-error').textContent = error.message; }
     finally { submit.disabled = false; }
   };

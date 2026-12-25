@@ -1,16 +1,16 @@
 import PDFDocument from 'pdfkit';
 import { existsSync } from 'node:fs';
-import { balances } from '../public/splits.js';
+import { balances, outstanding } from '../public/splits.js';
 
 const money = value => `INR ${(value / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const balanceText = value => value > 0 ? `Owes you ${money(value)}` : value < 0 ? `You owe ${money(-value)}` : 'No net balance';
 
 export function peopleReport(rows, people) {
   const confirmed = rows.filter(t => !t.review && t.type === 'expense' && t.split);
-  const net = balances(confirmed, people);
+  const open = outstanding(confirmed, people);
   const name = id => id === 'me' ? 'You' : people.find(p => p.id === id)?.name || 'Unknown person';
   return people.map(person => ({
-    ...person, balance: (net.get(person.id) || 0) - (person.settledBalance || 0),
+    ...person, balance: open.get(person.id), settlements: person.settlements || [],
     transactions: confirmed.filter(t => t.split.paidBy === person.id || t.split.shares.some(s => s.id === person.id))
       .sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id))
       .map(t => ({ date: t.date, merchant: t.merchant, total: t.amount, payer: name(t.split.paidBy),
@@ -38,7 +38,7 @@ export function createPeoplePdf(rows, people, profileName = '', now = new Date()
   text('People & balances', 25);
   text(`${profileName ? `Prepared for ${profileName} | ` : ''}Generated ${new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium' }).format(now)}`, 9, '#656570');
   doc.moveDown();
-  text('Transactions include all confirmed splits. Balances start after the most recent settlement with each person. Amounts are in INR; debts between other people are not included.', 10, '#656570');
+  text('Transactions include all confirmed splits. Balances are what remains after recorded settlements. Amounts are in INR; debts between other people are not included.', 10, '#656570');
   doc.moveDown();
   const receivable = report.reduce((sum, p) => sum + Math.max(0, p.balance), 0);
   const payable = report.reduce((sum, p) => sum + Math.max(0, -p.balance), 0);
@@ -56,6 +56,11 @@ export function createPeoplePdf(rows, people, profileName = '', now = new Date()
     doc.addPage();
     text(person.name, 22, '#5748b5');
     text(balanceText(person.balance), 14);
+    for (const settlement of person.settlements) {
+      space(20);
+      const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(settlement.at));
+      text(`Settled ${date}: ${settlement.amount > 0 ? 'they paid you' : 'you paid them'} ${money(Math.abs(settlement.amount))}`, 10, '#656570');
+    }
     doc.moveDown();
     if (!person.transactions.length) { text('No confirmed split transactions for this person.'); continue; }
     for (const transaction of person.transactions) {

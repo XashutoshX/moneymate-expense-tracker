@@ -82,6 +82,7 @@ async function load(rows) {
     $('#connect').textContent = 'Sign in with Google';
     return;
   }
+  $('#sign-out').hidden = false;
   $('#auto-review').checked = status.autoReview;
   $('#connection').textContent = status.connected ? `Connected to ${status.email}` : 'Upload a statement or add transactions below. Connect Gmail to sync bank alerts too.';
   $('#setup').hidden = status.configured;
@@ -130,7 +131,7 @@ function render() {
     statusPill.className = `status-pill${t.review ? ' pending' : t.note.startsWith('Automatically confirmed') ? ' automatic' : ''}`;
     statusPill.textContent = statusLabel;
     row.children[4].replaceChildren(statusPill);
-    row.children[0].append(document.createElement('br'), document.createTextNode(t.time || 'Time not provided'));
+    row.children[0].append(' ', document.createElement('br'), document.createTextNode(t.time || 'Time not provided'));
     row.children[1].append(document.createElement('br'), document.createTextNode(`${t.bank || 'HDFC'}${t.id.startsWith('manual-') ? ' · Manual' : t.id.startsWith('statement-') ? ' · Statement' : ''}`));
     const cell = document.createElement('td'), button = document.createElement('button');
     button.className = 'secondary'; button.textContent = t.review ? 'Review' : 'Edit';
@@ -272,7 +273,7 @@ $('#disconnect').onclick = async () => {
     transactions = [];
     features.clear();
     $('#connect').textContent = 'Connect Gmail';
-    $('#disconnect').hidden = true;
+    $('#disconnect').hidden = true; $('#sign-out').hidden = true;
     $('#sync').disabled = true;
     $('#connection').textContent = 'Signed out. Connect Gmail again to view your private workspace.';
     $('#last-sync').textContent = 'No imports yet';

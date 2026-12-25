@@ -24,7 +24,7 @@ test('report matches net balances and includes payers outside the split particip
 
 test('PDF contains balances, details, continued pages and an empty state', async () => {
   const many = [...rows, ...Array.from({ length: 18 }, (_, i) => ({ ...rows[0], id: `long-${i}`, merchant: 'Long merchant description '.repeat(4) }))];
-  const buffer = await createPeoplePdf(many, people, 'Test owner');
+  const buffer = await createPeoplePdf(many, [{ ...people[0], settlements: [{ id: 's', amount: -5000, at: '2026-09-20T10:00:00.000Z' }] }, ...people.slice(1)], 'Test owner');
   assert.equal(buffer.subarray(0, 5).toString(), '%PDF-');
   const doc = await getDocument({ data: new Uint8Array(buffer), useSystemFonts: true }).promise;
   let text = '';
@@ -33,6 +33,7 @@ test('PDF contains balances, details, continued pages and an empty state', async
   assert.match(text, /Alice/); assert.match(text, /Bob/); assert.match(text, /Casey/);
   assert.match(text, /Their share: INR 0.00/);
   assert.match(text, /Paid by: Alice/);
+  assert.match(text, /Settled 2026-09-20: you paid them INR 50.00/);
   assert.match(text, /continued/);
   assert.match(text, /No confirmed split transactions/);
   assert.match(text, new RegExp(`Page ${doc.numPages} of ${doc.numPages}`));

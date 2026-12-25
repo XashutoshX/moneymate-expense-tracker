@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { db, get, set, userId, isPostgres, all, one, run, transaction } from './store.js';
-import { allocate, balances } from '../public/splits.js';
+import { allocate, outstanding } from '../public/splits.js';
 
 export function listTransactions() {
   if (isPostgres) return (async () => (await all(`SELECT t.*, s.data AS split_json FROM transactions t LEFT JOIN splits s ON s.user_id=t.user_id AND s.transaction_id=t.id WHERE t.user_id=? ORDER BY date DESC, time DESC, t.id DESC`, [userId()])).map(({ split_json, ...t }) => ({ ...t, split: split_json ? JSON.parse(split_json) : null })))();
@@ -54,9 +54,57 @@ function settlementMap(value) {
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch { return {}; }
 }
-function withSettlements(people, value) {
-  const settled = settlementMap(value);
-  return people.map(person => ({ ...person, settledBalance: Number.isSafeInteger(settled[person.id]) ? settled[person.id] : 0 }));
+function settlementList(value) {
+  try { const list = JSON.parse(value || '[]'); return Array.isArray(list) ? list : []; }
+  catch { return []; }
+}
+// peopleSettlements holds totals settled before history existed; settlementHistory holds every settlement since.
+function withSettlements(people, baseline, history) {
+  const settled = settlementMap(baseline), entries = settlementList(history);
+  return people.map(person => {
+    const settlements = entries.filter(entry => entry.personId === person.id).map(({ id, amount, at }) => ({ id, amount, at }));
+    return { ...person, settlements, settledBalance: settlements.reduce((sum, entry) => sum + entry.amount, Number.isSafeInteger(settled[person.id]) ? settled[person.id] : 0) };
+  });
+}
+// Lock the row while changing it so two settlements at once cannot overwrite each other.
+async function updateSettlementHistory(change) {
+  if (!isPostgres) return set('settlementHistory', JSON.stringify(change(settlementList(get('settlementHistory')))));
+  await transaction(async sql => {
+    await sql.run("INSERT INTO settings(user_id,key,value) VALUES (?,'settlementHistory','[]') ON CONFLICT DO NOTHING", [userId()]);
+    const row = await sql.one("SELECT value FROM settings WHERE user_id=? AND key='settlementHistory' FOR UPDATE", [userId()]);
+    await sql.run("UPDATE settings SET value=? WHERE user_id=? AND key='settlementHistory'", [JSON.stringify(change(settlementList(row.value))), userId()]);
+  });
+}
+async function settlementRequest(path, method, input) {
+  if (path === '/api/settlements' && method === 'POST') {
+    const { batchId, settlements } = input;
+    if (typeof batchId !== 'string' || !/^[0-9a-f-]{36}$/.test(batchId) || !Array.isArray(settlements) || !settlements.length
+      || settlements.some(item => !item || typeof item.personId !== 'string' || !Number.isSafeInteger(item.amount) || item.amount === 0)
+      || new Set(settlements.map(item => item.personId)).size !== settlements.length) throw new Error('Choose at least one person and enter a valid amount.');
+    const rows = await listTransactions(), people = await featureRequest('/api/people', 'GET'), baseline = await get('peopleSettlements');
+    await updateSettlementHistory(history => {
+      if (history.some(entry => entry.batchId === batchId)) return history; // A retried request must not settle twice.
+      const open = outstanding(rows, withSettlements(people, baseline, JSON.stringify(history))), at = new Date().toISOString();
+      return [...history, ...settlements.map(({ personId, amount }) => {
+        const person = people.find(item => item.id === personId);
+        if (!person) throw new Error('Person not found.');
+        const balance = open.get(personId);
+        if (Math.sign(amount) !== Math.sign(balance) || Math.abs(amount) > Math.abs(balance)) throw new Error(`The amount is more than the current balance with ${person.name}. Refresh the page and try again.`);
+        return { id: randomUUID(), batchId, personId, amount, at };
+      })];
+    });
+    return featureRequest('/api/people', 'GET');
+  }
+  // Undo one settlement by its id, or everyone settled together by the batch id.
+  if (path.startsWith('/api/settlements/') && method === 'DELETE') {
+    const id = decodeURIComponent(path.slice('/api/settlements/'.length));
+    await updateSettlementHistory(history => {
+      const kept = history.filter(entry => entry.id !== id && entry.batchId !== id);
+      if (kept.length === history.length) throw new Error('This settlement was already undone. Refresh the page.');
+      return kept;
+    });
+    return featureRequest('/api/people', 'GET');
+  }
 }
 async function cardRequest(path, method, input) {
   const cards = cardList(await get('creditCards'));
@@ -87,6 +135,7 @@ async function cardRequest(path, method, input) {
 }
 export function featureRequest(path, method, input) {
   if (path === '/api/cards' || path.startsWith('/api/cards/')) return cardRequest(path, method, input);
+  if (path === '/api/settlements' || path.startsWith('/api/settlements/')) return settlementRequest(path, method, input);
   if (isPostgres) return featureRequestPostgres(path, method, input);
   if (path === '/api/alert-senders' && method === 'GET') return alertSenderList(get('alertSenders'));
   if (path === '/api/alert-senders' && method === 'POST') {
@@ -113,22 +162,13 @@ export function featureRequest(path, method, input) {
     set('profileName', input.name.trim()); set('profilePhoto', input.photo);
     return { ok: true };
   }
-  if (path === '/api/people' && method === 'GET') return withSettlements(db.prepare('SELECT id,name FROM people WHERE user_id=? ORDER BY name').all(userId()), get('peopleSettlements'));
+  if (path === '/api/people' && method === 'GET') return withSettlements(db.prepare('SELECT id,name FROM people WHERE user_id=? ORDER BY name').all(userId()), get('peopleSettlements'), get('settlementHistory'));
   if (path === '/api/people' && method === 'POST') {
     const name = typeof input.name === 'string' ? input.name.trim() : '';
     if (!name || name.length > 60) throw new Error('Enter a person name up to 60 characters.');
     if (db.prepare('SELECT id FROM people WHERE user_id=? AND name=? COLLATE NOCASE').get(userId(),name)) throw new Error('This person already exists.');
     const id = randomUUID(); db.prepare('INSERT INTO people(user_id,id,name) VALUES (?, ?, ?)').run(userId(),id,name);
-    return { id, name, settledBalance: 0 };
-  }
-  if (path.startsWith('/api/people/') && path.endsWith('/settle') && method === 'POST') {
-    const id = decodeURIComponent(path.slice('/api/people/'.length, -'/settle'.length));
-    const people = db.prepare('SELECT id,name FROM people WHERE user_id=? ORDER BY name').all(userId());
-    if (!people.some(person => person.id === id)) throw new Error('Person not found.');
-    const settled = settlementMap(get('peopleSettlements'));
-    settled[id] = balances(listTransactions(), people).get(id) || 0;
-    set('peopleSettlements', JSON.stringify(settled));
-    return { id, settledBalance: settled[id] };
+    return { id, name, settledBalance: 0, settlements: [] };
   }
   if (path.startsWith('/api/splits/') && ['POST', 'DELETE'].includes(method)) {
     const id = decodeURIComponent(path.slice('/api/splits/'.length));
@@ -170,21 +210,12 @@ async function featureRequestPostgres(path, method, input) {
     if (typeof input.photo !== 'string' || input.photo.length > 400000 || (input.photo && !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(input.photo))) throw new Error('Choose a PNG, JPEG or WebP photo under 250 KB.');
     await set('profileName', input.name.trim()); await set('profilePhoto', input.photo); return { ok: true };
   }
-  if (path === '/api/people' && method === 'GET') return withSettlements(await all('SELECT id,name FROM people WHERE user_id=? ORDER BY name', [userId()]), await get('peopleSettlements'));
+  if (path === '/api/people' && method === 'GET') return withSettlements(await all('SELECT id,name FROM people WHERE user_id=? ORDER BY name', [userId()]), await get('peopleSettlements'), await get('settlementHistory'));
   if (path === '/api/people' && method === 'POST') {
     const name = typeof input.name === 'string' ? input.name.trim() : '';
     if (!name || name.length > 60) throw new Error('Enter a person name up to 60 characters.');
     if (await one('SELECT id FROM people WHERE user_id=? AND LOWER(name)=LOWER(?)', [userId(), name])) throw new Error('This person already exists.');
-    const id = randomUUID(); await run('INSERT INTO people(user_id,id,name) VALUES (?,?,?)', [userId(), id, name]); return { id, name, settledBalance: 0 };
-  }
-  if (path.startsWith('/api/people/') && path.endsWith('/settle') && method === 'POST') {
-    const id = decodeURIComponent(path.slice('/api/people/'.length, -'/settle'.length));
-    const people = await all('SELECT id,name FROM people WHERE user_id=? ORDER BY name', [userId()]);
-    if (!people.some(person => person.id === id)) throw new Error('Person not found.');
-    const settled = settlementMap(await get('peopleSettlements'));
-    settled[id] = balances(await listTransactions(), people).get(id) || 0;
-    await set('peopleSettlements', JSON.stringify(settled));
-    return { id, settledBalance: settled[id] };
+    const id = randomUUID(); await run('INSERT INTO people(user_id,id,name) VALUES (?,?,?)', [userId(), id, name]); return { id, name, settledBalance: 0, settlements: [] };
   }
   if (path.startsWith('/api/splits/') && ['POST', 'DELETE'].includes(method)) {
     const id = decodeURIComponent(path.slice('/api/splits/'.length));

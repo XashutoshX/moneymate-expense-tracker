@@ -27,6 +27,7 @@ test('analytics dashboard prioritizes behavior and removes unwanted views', () =
     document.querySelector('.budget-editor button').click();
     assert.equal(document.querySelector('.analytics-kpis').textContent, before);
     assert.match(document.querySelector('.budget-editor').textContent, /Save budgets/);
+    assert.equal(document.querySelectorAll('.analytics-kpis').length, 1, 'saving budgets redraws the dashboard in place');
   } finally {
     globalThis.document = previous.document;
     globalThis.localStorage = previous.localStorage;

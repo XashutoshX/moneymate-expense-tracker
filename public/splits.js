@@ -40,6 +40,12 @@ export function balances(transactions, people) {
   return result;
 }
 
+// Positive: they owe you. Negative: you owe them.
+export function outstanding(transactions, people) {
+  const net = balances(transactions, people);
+  return new Map(people.map(p => [p.id, net.get(p.id) - (p.settledBalance || 0)]));
+}
+
 export function myExpense(t) {
   return t.split ? t.split.shares.find(p => p.id === 'me')?.amount || 0 : t.amount;
 }
